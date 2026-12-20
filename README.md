@@ -11,13 +11,13 @@ docker run -d --name bookkeeper --restart unless-stopped \
   --security-opt no-new-privileges \
   -e STORAGE_BUDGET=500GB \
   -p 6881:6881 -p 6881:6881/udp \
-  -v bookkeeper-data:/data \
+  -v bk-data:/data \
   ghcr.io/elboletaire/bookkeeper
 ```
 
 `STORAGE_BUDGET` is the only required setting. Forward port 6881 (TCP and UDP) on your router so other peers can reach you.
 
-To see what it would do without downloading anything, add `-e DRY_RUN=true` and read the logs.
+To see what it would do without downloading anything, add `-e DRY_RUN=true` and read the `would add` and `would remove` lines in the logs.
 
 ## Configuration
 
@@ -31,23 +31,23 @@ All settings are environment variables. Sizes take a unit (`500GB`, `1.5TiB`, `2
 | `INCLUDE_DEAD` | `false` | Also pick torrents with 0 seeders. |
 | `INCLUDE_METADATA` | `true` | Also pick metadata torrents (database dumps), not only book data. |
 | `SOURCES` | all | Comma-separated list of feed `source` values to pick from. |
-| `MIN_SIZE` | no limit | Smallest torrent to pick. |
-| `MAX_SIZE` | no limit | Largest torrent to pick. Must not be below `MIN_SIZE`. |
+| `MIN_SIZE` | no limit | Smallest torrent to pick. `0` means no limit. |
+| `MAX_SIZE` | no limit | Largest torrent to pick. `0` means no limit. Must not be below `MIN_SIZE`. |
 | `REFRESH_INTERVAL` | `2h` | How often to fetch the feed and rebalance. Minimum `5m`. |
 | `DROP_SEEDERS` | `10` | Seeder count at which a torrent counts as recovered. Minimum 7. |
 | `DROP_AFTER` | `72h` | How long a torrent must stay recovered before it is dropped. |
 | `MIN_HOLD` | `168h` | Shortest time to keep a torrent before dropping it as recovered. |
-| `STALL_AFTER` | `168h` | Drop an incomplete torrent after this long without download progress. |
-| `DRY_RUN` | `false` | Log what would be added and removed; change nothing. |
+| `STALL_AFTER` | `168h` | Drop an incomplete torrent after this long without download progress. At least `REFRESH_INTERVAL`. |
+| `DRY_RUN` | `false` | Log what would be added and removed; add and remove nothing. The engine still starts, and the embedded one opens its port. |
 | `DATA_DIR` | `/data` | Where torrents and state are stored. |
 | `DATA_URL` | ATor's `swarm_triage.json` | Feed URL (`http` or `https`). |
 | `LISTEN_PORT` | `6881` | BitTorrent port. Embedded engine only. |
-| `QBIT_URL` | required for `qbittorrent` | qBittorrent WebUI address, such as `http://qbittorrent:8080`. |
+| `QBIT_URL` | required for `qbittorrent` | qBittorrent WebUI address (`http` or `https`), as reachable from bookkeeper. |
 | `QBIT_USER` | `admin` | WebUI user. |
 | `QBIT_PASS` | empty | WebUI password. Leave empty if the WebUI needs no login. |
 | `QBIT_SAVE_PATH` | qBittorrent's default | Download folder, as qBittorrent sees the path. |
 
-An invalid value stops the program at start with an error that names the variable (exit code 2).
+An invalid value, including an unknown `ENGINE` or `STRATEGY` or a negative duration, stops the program at start with an error that names the variable (exit code 2).
 
 ## How it picks
 
@@ -81,14 +81,14 @@ Every `REFRESH_INTERVAL`, bookkeeper fetches the feed, drops what no longer need
 
 A torrent is dropped when:
 
-- **It recovered.** It has had at least `DROP_SEEDERS` seeders for `DROP_AFTER` without a break, and you have held it for at least `MIN_HOLD`. The seeder count includes your own instance.
+- **It recovered.** It has had at least `DROP_SEEDERS` seeders for `DROP_AFTER` without a break, you have held it for at least `MIN_HOLD`, and it is still in the feed. The seeder count includes your own instance.
 - **It stalled.** It is incomplete and has made no download progress for `STALL_AFTER`. Complete torrents never stall.
 - **It is obsolete.** The feed marks it as superseded. This applies at once.
 - **You are over budget.** After you lower `STORAGE_BUDGET`, torrents are removed until the rest fits: incomplete ones first (least progress first), then complete ones with the most seeders.
 
-A torrent dropped as recovered, stalled or obsolete is not added again for 14 days.
+A torrent dropped as recovered, stalled or obsolete is not added again for 14 days. Neither is one the engine refused to add.
 
-If the feed cannot be fetched, the last downloaded copy is used. When the feed's data is more than 24 hours old, no torrent is dropped as recovered.
+If the feed cannot be fetched, the last good copy is used. When the feed's data is more than 24 hours old or carries no date, no torrent is dropped as recovered; picks and the other removals still run.
 
 ## Storage budget
 
@@ -116,13 +116,14 @@ docker run -d --name bookkeeper --restart unless-stopped \
   --security-opt no-new-privileges \
   -e STORAGE_BUDGET=500GB \
   -e ENGINE=qbittorrent \
-  -e QBIT_URL=http://qbittorrent:8080 \
+  -e QBIT_URL=http://192.168.1.10:8080 \
   -e QBIT_USER=admin -e QBIT_PASS=secret \
-  -v bookkeeper-data:/data \
+  -v bk-data:/data \
   ghcr.io/elboletaire/bookkeeper
 ```
 
-- It only lists, counts and deletes torrents in the `bookkeeper` category, which it creates. Your other torrents are never touched and do not count against the budget.
+- It only lists, counts and deletes torrents in the `bookkeeper` category, which it creates. Your other torrents, including those in subcategories such as `bookkeeper/x`, are never touched and do not count against the budget.
+- `QBIT_URL` must be reachable from the container: the host's LAN address, or the service name when both containers share a Docker network.
 - Dropping a torrent deletes its files through qBittorrent.
 - Your qBittorrent settings still apply, including seeding time and ratio limits. A limit that stops or removes torrents works against bookkeeper; exempt the category or raise the limits.
 - Port forwarding is qBittorrent's business here; bookkeeper publishes no ports.
@@ -135,19 +136,20 @@ This engine also works without Docker: [build the binary](#build-from-source) an
 | File | Setup |
 |---|---|
 | `docker-compose.yml` | Embedded engine, hardened (read-only root, no capabilities). |
-| `docker-compose.qbittorrent.yml` | Drives a qBittorrent container or one on the host. |
-| `docker-compose.vpn.yml` | Embedded engine behind a [gluetun](https://github.com/qdm12/gluetun) VPN container. `LISTEN_PORT` must equal the port your VPN provider forwards. |
+| `docker-compose.qbittorrent.yml` | Drives a qBittorrent you already run. The file has no qBittorrent service: add yours, join its network, or use the commented host alternative. `QBIT_PASS` is read from your shell or an `.env` file. |
+| `docker-compose.vpn.yml` | Embedded engine behind a [gluetun](https://github.com/qdm12/gluetun) VPN container. Needs a provider that forwards a port; `LISTEN_PORT` must equal that port. Fill in the placeholder provider settings first. |
 
 ```sh
 docker compose up -d
-docker compose -f docker-compose.vpn.yml up -d
+docker compose -f docker-compose.qbittorrent.yml up -d
 ```
 
 ## Data and volumes
 
 ```
-/data/torrents/<btih>/   one folder per torrent (embedded engine)
-/data/bookkeeper/        state, feed cache, engine files, heartbeat
+/data/torrents/<btih>/     one folder per torrent (embedded engine)
+/data/bookkeeper/          state, feed cache, heartbeat
+/data/bookkeeper/engine/   embedded engine's own state
 ```
 
 Keep `/data` on a volume: without it, a new container downloads everything again.
@@ -164,9 +166,9 @@ The image has a health check: `bookkeeper healthcheck` succeeds when the engine 
 
 | Symptom | Likely cause |
 |---|---|
-| Exits at once with code 2 | Invalid setting; the log names the variable. |
-| Permission errors on `/data` | Bind mount not owned by uid 65532. |
-| Exits at start with code 1 | The engine could not start. With `ENGINE=qbittorrent`: qBittorrent unreachable or wrong credentials. |
+| Exits at once with code 2 | Invalid setting; the error names the variable. |
+| Exits at start with code 1, permission errors on `/data` | Bind mount not owned by uid 65532. |
+| Exits at start with code 1, `start engine` in the log | The engine could not start. Embedded: `LISTEN_PORT` already in use. With `ENGINE=qbittorrent`: qBittorrent unreachable or wrong credentials. |
 | Turns `unhealthy` | The engine stopped answering. With `ENGINE=qbittorrent`, check that qBittorrent is up. |
 | Nothing is added | No candidate fits the remaining budget or filters. Try `DRY_RUN=true` with a larger budget or fewer filters. |
 | Torrents download slowly or never finish | Few seeders is why they were picked. They are dropped after `STALL_AFTER` without progress. |
