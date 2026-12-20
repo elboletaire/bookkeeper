@@ -1,4 +1,4 @@
-// Package config reads bookkeeper's settings from the environment.
+// Package config reads the tool's settings from the environment.
 package config
 
 import (
@@ -21,10 +21,10 @@ const (
 	EngineQBittorrent = "qbittorrent"
 )
 
-// ReaddCooldown is how long a dropped torrent waits before it can be picked again.
+// ReaddCooldown keeps torrents dropped as obsolete, healthy or stalled, or rejected by the engine, out of selection; over-budget drops are not held back.
 const ReaddCooldown = 336 * time.Hour
 
-// MaxFeedAge is the oldest triage feed the curator will act on.
+// MaxFeedAge bounds how old a feed's scrape may be before its seeder counts stop driving healthy drops; older or undated feeds still drive picks and other removals.
 const MaxFeedAge = 24 * time.Hour
 
 const (
@@ -106,7 +106,7 @@ func Load(getenv func(string) string) (Config, error) {
 	setString(&c.QBitURL, "QBIT_URL")
 	setString(&c.QBitUser, "QBIT_USER")
 	setString(&c.QBitSavePath, "QBIT_SAVE_PATH")
-	// Passwords are taken verbatim, not trimmed.
+	// Spaces can be part of a password, so QBIT_PASS is not trimmed.
 	c.QBitPass = getenv("QBIT_PASS")
 	if v := env("SOURCES"); v != "" {
 		c.Sources = splitList(v)
@@ -154,8 +154,17 @@ func (c Config) validate() error {
 	if c.ListenPort < 1 || c.ListenPort > 65535 {
 		return errors.New("LISTEN_PORT: must be between 1 and 65535")
 	}
-	if c.DropAfter < 0 || c.MinHold < 0 || c.StallAfter < 0 {
-		return errors.New("DROP_AFTER, MIN_HOLD and STALL_AFTER must not be negative")
+	for _, d := range []struct {
+		key string
+		v   time.Duration
+	}{{"DROP_AFTER", c.DropAfter}, {"MIN_HOLD", c.MinHold}, {"STALL_AFTER", c.StallAfter}} {
+		if d.v < 0 {
+			return fmt.Errorf("%s: must not be negative", d.key)
+		}
+	}
+	// Torrents still fetching metadata must not be dropped as stalled before a refresh can see them.
+	if c.StallAfter <= 0 || c.StallAfter < c.RefreshInterval {
+		return errors.New("STALL_AFTER: must be positive and at least REFRESH_INTERVAL")
 	}
 	if c.MinSize > 0 && c.MaxSize > 0 && c.MaxSize < c.MinSize {
 		return errors.New("MAX_SIZE: must be at least MIN_SIZE")
@@ -192,12 +201,9 @@ func parseInto[T any](dst *T, key, v string, parse func(string) (T, error)) erro
 	return nil
 }
 
-// optionalSize accepts "0" as no limit, which ParseSize itself rejects.
+// optionalSize lets zero through, since MIN_SIZE and MAX_SIZE treat it as no limit.
 func optionalSize(s string) (int64, error) {
-	if s == "0" {
-		return 0, nil
-	}
-	return ParseSize(s)
+	return parseSize(s)
 }
 
 func splitList(v string) []string {
@@ -228,6 +234,18 @@ var sizeUnits = map[string]float64{
 
 // ParseSize parses a human size such as "500GB", "1.5 TiB" or "500" (GB).
 func ParseSize(s string) (int64, error) {
+	n, err := parseSize(s)
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, fmt.Errorf("size %q must be positive", s)
+	}
+	return n, nil
+}
+
+// parseSize returns 0 for any zero value; ParseSize is the one that rejects it.
+func parseSize(s string) (int64, error) {
 	m := sizeRe.FindStringSubmatch(strings.ToLower(strings.TrimSpace(s)))
 	if m == nil {
 		return 0, fmt.Errorf("invalid size %q", s)
@@ -239,6 +257,9 @@ func ParseSize(s string) (int64, error) {
 	n, err := strconv.ParseFloat(m[1], 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid size %q: %w", s, err)
+	}
+	if n == 0 {
+		return 0, nil
 	}
 	size := math.Round(n * mult)
 	if size <= 0 {
@@ -253,7 +274,7 @@ func ParseSize(s string) (int64, error) {
 // TorrentsDir holds the downloaded torrent data.
 func (c Config) TorrentsDir() string { return filepath.Join(c.DataDir, "torrents") }
 
-// StateDir holds bookkeeper's own state under DataDir.
+// StateDir holds the tool's own state under DataDir.
 func (c Config) StateDir() string { return filepath.Join(c.DataDir, app.Name) }
 
 // EngineDir holds the embedded engine's state.

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/elboletaire/bookkeeper/internal/app"
 )
 
 func envMap(m map[string]string) func(string) string {
@@ -41,7 +43,7 @@ func TestParseSize(t *testing.T) {
 }
 
 func TestParseSizeErrors(t *testing.T) {
-	for _, in := range []string{"", "0", "0GB", "-5GB", "abc", "5XB", "1e3GB", "99999999999TB"} {
+	for _, in := range []string{"", "0", "0GB", "0.0", "00", "0.4B", "-5GB", "abc", "5XB", "1e3GB", "99999999999TB"} {
 		t.Run(in, func(t *testing.T) {
 			if _, err := ParseSize(in); err == nil {
 				t.Errorf("ParseSize(%q) succeeded, want error", in)
@@ -106,6 +108,20 @@ func TestLoadOverrides(t *testing.T) {
 	}
 }
 
+func TestLoadZeroSizeIsNoLimit(t *testing.T) {
+	for _, v := range []string{"0", "0GB", "0.0", "00"} {
+		t.Run(v, func(t *testing.T) {
+			c, err := Load(envMap(map[string]string{"STORAGE_BUDGET": "1TB", "MIN_SIZE": v, "MAX_SIZE": v}))
+			if err != nil {
+				t.Fatalf("Load(MIN_SIZE=MAX_SIZE=%q): %v", v, err)
+			}
+			if c.MinSize != 0 || c.MaxSize != 0 {
+				t.Errorf("MinSize/MaxSize = %d/%d, want 0/0", c.MinSize, c.MaxSize)
+			}
+		})
+	}
+}
+
 func TestLoadQBittorrent(t *testing.T) {
 	c, err := Load(envMap(map[string]string{
 		"STORAGE_BUDGET": "500GB",
@@ -141,6 +157,10 @@ func TestLoadErrors(t *testing.T) {
 		{"data url not http", map[string]string{"STORAGE_BUDGET": "1TB", "DATA_URL": "file:///tmp/x"}, "DATA_URL"},
 		{"bad bool", map[string]string{"STORAGE_BUDGET": "1TB", "INCLUDE_DEAD": "maybe"}, "INCLUDE_DEAD"},
 		{"negative drop after", map[string]string{"STORAGE_BUDGET": "1TB", "DROP_AFTER": "-1h"}, "DROP_AFTER"},
+		{"negative min hold", map[string]string{"STORAGE_BUDGET": "1TB", "MIN_HOLD": "-1h"}, "MIN_HOLD"},
+		{"negative stall after", map[string]string{"STORAGE_BUDGET": "1TB", "STALL_AFTER": "-1h"}, "STALL_AFTER"},
+		{"stall after zero", map[string]string{"STORAGE_BUDGET": "1TB", "STALL_AFTER": "0s"}, "STALL_AFTER"},
+		{"stall after below refresh", map[string]string{"STORAGE_BUDGET": "1TB", "REFRESH_INTERVAL": "2h", "STALL_AFTER": "1h"}, "STALL_AFTER"},
 		{"min above max", map[string]string{"STORAGE_BUDGET": "1TB", "MIN_SIZE": "10GB", "MAX_SIZE": "1GB"}, "MAX_SIZE"},
 		{"bad min size", map[string]string{"STORAGE_BUDGET": "1TB", "MIN_SIZE": "lots"}, "MIN_SIZE"},
 	}
@@ -192,10 +212,10 @@ func TestDirs(t *testing.T) {
 	if got, want := c.TorrentsDir(), filepath.Join("/d", "torrents"); got != want {
 		t.Errorf("TorrentsDir = %q, want %q", got, want)
 	}
-	if got, want := c.StateDir(), filepath.Join("/d", "bookkeeper"); got != want {
+	if got, want := c.StateDir(), filepath.Join("/d", app.Name); got != want {
 		t.Errorf("StateDir = %q, want %q", got, want)
 	}
-	if got, want := c.EngineDir(), filepath.Join("/d", "bookkeeper", "engine"); got != want {
+	if got, want := c.EngineDir(), filepath.Join("/d", app.Name, "engine"); got != want {
 		t.Errorf("EngineDir = %q, want %q", got, want)
 	}
 }
