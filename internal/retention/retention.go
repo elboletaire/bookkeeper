@@ -4,6 +4,7 @@ package retention
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -116,20 +117,20 @@ func Evaluate(held []engine.Torrent, rows map[string]triage.Row, st *State, p Po
 				e.HealthySince = nil
 			}
 		}
-		if feedFresh && e.HealthySince != nil &&
+		if feedFresh && hasRow && e.HealthySince != nil &&
 			now.Sub(*e.HealthySince) >= p.DropAfter && now.Sub(e.AddedAt) >= p.MinHold {
 			drop(t, ReasonHealthy)
 			dropped[t.BTIH] = true
 			continue
 		}
 
-		if t.Complete {
-			continue
-		}
-		if t.Progress > e.Progress+progressEpsilon {
+		// Any change in progress, including a regression from a recheck, restarts the stall timer.
+		// A complete torrent is never stalled, but its progress is still tracked so a later recheck counts as a change.
+		switch {
+		case t.Complete, math.Abs(t.Progress-e.Progress) > progressEpsilon:
 			e.Progress = t.Progress
 			e.ProgressAt = now
-		} else if now.Sub(e.ProgressAt) >= p.StallAfter {
+		case now.Sub(e.ProgressAt) >= p.StallAfter:
 			drop(t, ReasonStalled)
 			dropped[t.BTIH] = true
 		}

@@ -29,6 +29,8 @@ func policy() Policy {
 
 func ago(d time.Duration) time.Time { return now.Add(-d) }
 
+func after(d time.Duration) time.Time { return now.Add(d) }
+
 func ptr(t time.Time) *time.Time { return &t }
 
 // heldOf is a torrent of 1 GiB with its entry pre-seeded as if it had been held for a while.
@@ -317,5 +319,63 @@ func TestMissingRowKeptAndNilMapsTolerated(t *testing.T) {
 	}
 	if !res.Exclude[tor.BTIH] {
 		t.Errorf("held torrent missing from Exclude")
+	}
+}
+
+func TestCompleteThenRecheckIsNotStalled(t *testing.T) {
+	tor, _ := heldOf('a', 1, true)
+	st := NewState()
+	// Complete for days, then an unclean-shutdown recheck reports partial and then zero progress.
+	steps := []struct {
+		at       time.Time
+		progress float64
+		complete bool
+	}{
+		{ago(300 * time.Hour), 1, true},
+		{now, 0.98, false},
+		{after(200 * time.Hour), 0, false},
+	}
+	for _, s := range steps {
+		tor.Progress, tor.Complete = s.progress, s.complete
+		res := Evaluate([]engine.Torrent{tor}, nil, st, policy(), false, s.at)
+		if len(res.Removals) != 0 {
+			t.Fatalf("at %v (progress %v): removed %v, want kept", s.at, s.progress, res.Removals)
+		}
+	}
+}
+
+func TestProgressRegressionRestartsStallTimer(t *testing.T) {
+	tor, e := heldOf('a', 0.5, false)
+	e.ProgressAt = ago(200 * time.Hour)
+	st := &State{Torrents: map[string]*Entry{tor.BTIH: e}}
+
+	tor.Progress = 0.3
+	res := Evaluate([]engine.Torrent{tor}, nil, st, policy(), false, now)
+	if len(res.Removals) != 0 {
+		t.Fatalf("regression removed torrent in the same cycle: %v", res.Removals)
+	}
+	if e.Progress != 0.3 || !e.ProgressAt.Equal(now) {
+		t.Fatalf("entry after regression = %+v, want Progress 0.3 at now", e)
+	}
+
+	res = Evaluate([]engine.Torrent{tor}, nil, st, policy(), false, after(100*time.Hour))
+	if len(res.Removals) != 0 {
+		t.Fatalf("removed before StallAfter from the regression: %v", res.Removals)
+	}
+	res = Evaluate([]engine.Torrent{tor}, nil, st, policy(), false, after(200*time.Hour))
+	if got := removalsOf(res); !reflect.DeepEqual(got, []string{"a:stalled"}) {
+		t.Fatalf("removals after StallAfter = %v, want stalled", got)
+	}
+}
+
+func TestMissingRowNeverHealthyRemoval(t *testing.T) {
+	tor, e := heldOf('a', 1, true)
+	e.HealthySince = ptr(ago(200 * time.Hour))
+	st := &State{Torrents: map[string]*Entry{tor.BTIH: e}}
+
+	res := Evaluate([]engine.Torrent{tor}, nil, st, policy(), true, now)
+
+	if len(res.Removals) != 0 {
+		t.Fatalf("missing row removed torrent: %v", res.Removals)
 	}
 }
