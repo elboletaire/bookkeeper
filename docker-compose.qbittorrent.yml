@@ -1,0 +1,46 @@
+# qBittorrent engine: bookkeeper drives a qBittorrent you already run, over its WebUI.
+# It only lists, counts and deletes torrents in the category "bookkeeper".
+# The volume keeps bookkeeper's state and feed cache, not torrent data.
+services:
+  bookkeeper:
+    image: ghcr.io/elboletaire/bookkeeper:latest
+    # build: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    read_only: true
+    environment:
+      STORAGE_BUDGET: 500GB # required, at least 100MB; GB = 10^9 bytes, GiB = 2^30
+      ENGINE: qbittorrent
+      # Only works if you add your qBittorrent service to this file or join its network; qbittorrent is its service name.
+      QBIT_URL: http://qbittorrent:8080
+      # Alternative when qBittorrent runs on the Docker host, outside this compose file:
+      # QBIT_URL: http://host.docker.internal:8080
+      QBIT_USER: admin
+      # Read from your shell or an .env file next to this compose file, never committed.
+      QBIT_PASS: "${QBIT_PASS:-}"
+      # Path as qBittorrent sees it, not as bookkeeper sees it. Empty = qBittorrent's default.
+      # QBIT_SAVE_PATH: /downloads
+      # STRATEGY: mixed-rescue # mixed-rescue, danger-first, anna-formula, smallest-first, biggest-impact
+      # INCLUDE_DEAD: "false"
+      # INCLUDE_METADATA: "true"
+      # SOURCES: ""              # comma list of feed sources, empty = all
+      # MIN_SIZE: ""             # per torrent, empty = no limit
+      # MAX_SIZE: ""             # per torrent, empty = no limit
+      # REFRESH_INTERVAL: 2h     # minimum 5m
+      # DATA_URL: https://raw.githubusercontent.com/Project-ELYX/ATor/data/swarm_triage.json
+      # DROP_SEEDERS: "10"       # minimum 7
+      # DROP_AFTER: 72h
+      # MIN_HOLD: 168h
+      # STALL_AFTER: 168h        # at least REFRESH_INTERVAL
+      # DRY_RUN: "false"
+    # No published ports: bookkeeper does not accept peers here, qBittorrent does.
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+    volumes:
+      - bk-data:/data
+
+volumes:
+  bk-data:

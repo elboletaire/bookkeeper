@@ -1,0 +1,11 @@
+.git
+.github
+.worktrees
+.plan
+data
+*.md
+docker-compose*.yml
+bookkeeper
+dist
+*.test
+.env
