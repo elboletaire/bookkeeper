@@ -267,3 +267,48 @@ func TestExistingDataCompletes(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+func TestCorruptTorrentFileStillListed(t *testing.T) {
+	root := t.TempDir()
+	dataDir, stateDir := filepath.Join(root, "data"), filepath.Join(root, "state")
+	ctx := context.Background()
+
+	e := openEngine(t, dataDir, stateDir)
+	if err := e.Add(ctx, magnetFor(testBTIHA)); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, testBTIHA+".torrent"), []byte("garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	e = openEngine(t, dataDir, stateDir)
+	defer e.Close()
+	list, err := e.List(ctx)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 1 || list[0].BTIH != testBTIHA {
+		t.Fatalf("List after corrupt .torrent = %+v, want %s", list, testBTIHA)
+	}
+	if err := e.Remove(ctx, testBTIHA, false); err != nil {
+		t.Errorf("Remove of unrestored torrent: %v", err)
+	}
+}
+
+func TestNewRejectsCorruptIndex(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, indexFile), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := New(Options{DataDir: filepath.Join(root, "data"), StateDir: stateDir, Offline: true})
+	if err == nil || !strings.Contains(err.Error(), "to start over") {
+		t.Errorf("New with corrupt index = %v, want a message saying how to recover", err)
+	}
+}

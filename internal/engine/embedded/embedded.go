@@ -99,7 +99,8 @@ func New(o Options) (*Engine, error) {
 	e.index, err = loadIndex(e.indexPath())
 	if err != nil {
 		_ = e.Close()
-		return nil, err
+		return nil, fmt.Errorf("%w; restore %s from a backup, or delete %s and %s to start over",
+			err, e.indexPath(), o.DataDir, o.StateDir)
 	}
 	for btih, entry := range e.index {
 		if err := e.restore(btih, entry); err != nil {
@@ -110,33 +111,46 @@ func New(o Options) (*Engine, error) {
 }
 
 // restore prefers the saved .torrent so a complete torrent is complete at once, with no rehash.
+// A missing or unusable .torrent falls back to the magnet, which only costs a metadata fetch.
 func (e *Engine) restore(btih string, entry indexEntry) error {
-	mi, err := metainfo.LoadFromFile(e.torrentPath(btih))
-	if errors.Is(err, fs.ErrNotExist) {
-		t, err := e.cl.AddMagnet(entry.Magnet)
+	t, err := e.addFromTorrentFile(btih, entry.Magnet)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			e.logger.Warn("restore from torrent file, falling back to magnet", "btih", btih, "err", err)
+		}
+		t, err = e.cl.AddMagnet(entry.Magnet)
 		if err != nil {
 			return fmt.Errorf("add magnet: %w", err)
 		}
-		e.watch(t)
-		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("load torrent file: %w", err)
-	}
-	t, err := e.cl.AddTorrent(mi)
-	if err != nil {
-		return fmt.Errorf("add torrent file: %w", err)
-	}
-	spec, err := torrent.TorrentSpecFromMagnetUri(entry.Magnet)
-	if err != nil {
-		return fmt.Errorf("parse magnet trackers: %w", err)
-	}
-	t.AddTrackers(spec.Trackers)
 	e.watch(t)
 	return nil
 }
 
-// watch saves the metainfo once it is known and starts downloading.
+func (e *Engine) addFromTorrentFile(btih, magnet string) (*torrent.Torrent, error) {
+	mi, err := metainfo.LoadFromFile(e.torrentPath(btih))
+	if err != nil {
+		return nil, fmt.Errorf("load torrent file: %w", err)
+	}
+	if got := mi.HashInfoBytes().HexString(); got != btih {
+		return nil, fmt.Errorf("torrent file holds %s, want %s", got, btih)
+	}
+	t, err := e.cl.AddTorrent(mi)
+	if err != nil {
+		return nil, fmt.Errorf("add torrent file: %w", err)
+	}
+	spec, err := torrent.TorrentSpecFromMagnetUri(magnet)
+	if err != nil {
+		// The torrent still downloads from the trackers it already has.
+		e.logger.Warn("parse magnet trackers", "btih", btih, "err", err)
+		return t, nil
+	}
+	t.AddTrackers(spec.Trackers)
+	return t, nil
+}
+
+// watch saves the metainfo once it is known and starts downloading. It holds
+// e.mu while it writes, so a Remove or Close that wins the race stops it.
 func (e *Engine) watch(t *torrent.Torrent) {
 	go func() {
 		select {
@@ -144,12 +158,23 @@ func (e *Engine) watch(t *torrent.Torrent) {
 		case <-t.Closed():
 			return
 		}
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		btih := t.InfoHash().HexString()
+		select {
+		case <-t.Closed():
+			return
+		default:
+		}
+		if _, ok := e.index[btih]; !ok {
+			return
+		}
 		var buf bytes.Buffer
 		mi := t.Metainfo()
 		if err := mi.Write(&buf); err != nil {
-			e.logger.Error("encode torrent file", "btih", t.InfoHash().HexString(), "err", err)
-		} else if err := fsutil.WriteFileAtomic(e.torrentPath(t.InfoHash().HexString()), buf.Bytes(), 0o644); err != nil {
-			e.logger.Error("save torrent file", "btih", t.InfoHash().HexString(), "err", err)
+			e.logger.Error("encode torrent file", "btih", btih, "err", err)
+		} else if err := fsutil.WriteFileAtomic(e.torrentPath(btih), buf.Bytes(), 0o644); err != nil {
+			e.logger.Error("save torrent file", "btih", btih, "err", err)
 		}
 		t.DownloadAll()
 	}()
@@ -164,8 +189,10 @@ func (e *Engine) List(_ context.Context) ([]engine.Torrent, error) {
 		if err := ih.FromHexString(btih); err != nil {
 			continue
 		}
+		// An entry whose torrent failed to restore is still listed, so the curator can Remove it.
 		t, ok := e.cl.Torrent(ih)
 		if !ok {
+			out = append(out, engine.Torrent{BTIH: btih, AddedAt: entry.AddedAt})
 			continue
 		}
 		out = append(out, describe(t, btih, entry))
@@ -223,17 +250,18 @@ func (e *Engine) Remove(_ context.Context, btih string, deleteData bool) error {
 			e.logger.Warn("delete piece completion", "btih", btih, "err", err)
 		}
 	}
+	// Data goes before the index entry: if the delete fails, the entry stays and a retry can finish it.
+	if deleteData {
+		if err := os.RemoveAll(filepath.Join(e.dataDir, btih)); err != nil {
+			return fmt.Errorf("remove data: %w", err)
+		}
+	}
 	delete(e.index, btih)
 	if err := e.saveIndexLocked(); err != nil {
 		return err
 	}
 	if err := os.Remove(e.torrentPath(btih)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove torrent file: %w", err)
-	}
-	if deleteData {
-		if err := os.RemoveAll(filepath.Join(e.dataDir, btih)); err != nil {
-			return fmt.Errorf("remove data: %w", err)
-		}
 	}
 	return nil
 }
