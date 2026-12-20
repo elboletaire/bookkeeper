@@ -150,8 +150,6 @@ func jitterWidth(strategy string) float64 {
 	}
 }
 
-// greedy takes each item that still fits the remaining budget, skipping the
-// ones that don't and continuing with the rest.
 func greedy(items []item, budget int64) []triage.Row {
 	var picked []triage.Row
 	var used int64

@@ -236,6 +236,59 @@ func TestGreedySkipsOversizedAndContinues(t *testing.T) {
 	}
 }
 
+// The two rows' sort keys differ by more than 2*w, so jitter must not reorder them.
+func TestSelectJitterKeepsWideGaps(t *testing.T) {
+	cases := []struct {
+		name     string
+		strategy string
+		first    triage.Row
+		second   triage.Row
+	}{
+		{
+			name:     "danger-first",
+			strategy: DangerFirst,
+			first:    withSeeders(row("a", triage.DangerCritical, 1), 0),
+			second:   withSeeders(row("b", triage.DangerCritical, 1), 10),
+		},
+		{
+			name:     "anna-formula",
+			strategy: AnnaFormula,
+			first:    withScore(row("a", triage.DangerCritical, 1), 0),
+			second:   withScore(row("b", triage.DangerCritical, 1), 10),
+		},
+		{
+			name:     "smallest-first",
+			strategy: SmallestFirst,
+			first:    row("a", triage.DangerCritical, 1),
+			second:   row("b", triage.DangerCritical, 5),
+		},
+		{
+			name:     "biggest-impact",
+			strategy: BiggestImpact,
+			first:    row("a", triage.DangerCritical, 5),
+			second:   row("b", triage.DangerCritical, 1),
+		},
+		{
+			name:     "mixed-rescue",
+			strategy: MixedRescue,
+			first:    withSeeders(row("a", triage.DangerCritical, 1), 0),
+			second:   withSeeders(row("b", triage.DangerCritical, 1), 10),
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			for seed := range uint64(3) {
+				o := options(c.strategy)
+				o.Rand = rand.New(rand.NewPCG(seed, 3))
+				got := mustSelect(t, []triage.Row{c.second, c.first}, o)
+				if !slices.Equal(got, []string{"a", "b"}) {
+					t.Errorf("seed %d: selected %v, want [a b]", seed, got)
+				}
+			}
+		})
+	}
+}
+
 func TestSwarmBonusPrecedence(t *testing.T) {
 	cases := []struct {
 		name     string
