@@ -268,7 +268,8 @@ func TestExistingDataCompletes(t *testing.T) {
 	}
 }
 
-func TestCorruptTorrentFileStillListed(t *testing.T) {
+// TestRestoreFallsBackToMagnet corrupts the saved .torrent, so restore must fall back to the magnet.
+func TestRestoreFallsBackToMagnet(t *testing.T) {
 	root := t.TempDir()
 	dataDir, stateDir := filepath.Join(root, "data"), filepath.Join(root, "state")
 	ctx := context.Background()
@@ -307,8 +308,69 @@ func TestNewRejectsCorruptIndex(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stateDir, indexFile), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := New(Options{DataDir: filepath.Join(root, "data"), StateDir: stateDir, Offline: true})
+	_, err := New(Options{
+		DataDir:  filepath.Join(root, "data"),
+		StateDir: stateDir,
+		Offline:  true,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
 	if err == nil || !strings.Contains(err.Error(), "to start over") {
 		t.Errorf("New with corrupt index = %v, want a message saying how to recover", err)
+	}
+}
+
+// TestMissingTorrentListedAndRemovable covers an index entry whose magnet cannot
+// be restored: List must still report it, and Remove must clean up its data.
+func TestMissingTorrentListedAndRemovable(t *testing.T) {
+	root := t.TempDir()
+	dataDir, stateDir := filepath.Join(root, "data"), filepath.Join(root, "state")
+	ctx := context.Background()
+
+	torrentDir := filepath.Join(dataDir, testBTIHA)
+	for _, dir := range []string{stateDir, torrentDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(torrentDir, "x"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]indexEntry{testBTIHA: {Magnet: "not a magnet", AddedAt: time.Now()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, indexFile), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	e := openEngine(t, dataDir, stateDir)
+	defer e.Close()
+	list, err := e.List(ctx)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 1 || list[0].BTIH != testBTIHA || list[0].SizeBytes != 0 || list[0].Complete {
+		t.Fatalf("List = %+v, want %s with unknown size and not complete", list, testBTIHA)
+	}
+
+	if err := e.Remove(ctx, testBTIHA, true); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if _, err := os.Stat(torrentDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("data dir kept after Remove: %v", err)
+	}
+	if list, _ := e.List(ctx); len(list) != 0 {
+		t.Errorf("List after Remove = %+v, want empty", list)
+	}
+	raw, err = os.ReadFile(filepath.Join(stateDir, indexFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index map[string]indexEntry
+	if err := json.Unmarshal(raw, &index); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := index[testBTIHA]; ok {
+		t.Errorf("index still holds %s after Remove", testBTIHA)
 	}
 }
