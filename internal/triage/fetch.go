@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/elboletaire/bookkeeper/internal/app"
+	"github.com/elboletaire/bookkeeper/internal/engine"
 	"github.com/elboletaire/bookkeeper/internal/fsutil"
 )
 
@@ -59,17 +60,22 @@ type cacheMeta struct {
 // Fetch prefers the network but falls back to the cached feed, so a flaky
 // upstream does not stop the curator from acting on the last good data.
 func (f *Fetcher) Fetch(ctx context.Context) (*Feed, error) {
-	feed, err := f.download(ctx)
+	feed, err := f.download(ctx, true)
 	if errors.Is(err, errNotModified) {
 		cached, cerr := f.readCache()
-		if cerr != nil {
-			return nil, fmt.Errorf("feed not modified but cache unusable: %w", cerr)
+		if cerr == nil {
+			cached.FromCache = true
+			return cached, nil
 		}
-		cached.FromCache = true
-		return cached, nil
+		// A 304 for a body we cannot read is useless, so ask again unconditionally once.
+		slog.Warn("cached triage feed unusable, refetching", "dir", f.CacheDir, "err", cerr)
+		feed, err = f.download(ctx, false)
 	}
 	if err == nil {
 		return feed, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 
 	cached, cerr := f.readCache()
@@ -84,13 +90,13 @@ func (f *Fetcher) Fetch(ctx context.Context) (*Feed, error) {
 	return cached, nil
 }
 
-func (f *Fetcher) download(ctx context.Context) (*Feed, error) {
+func (f *Fetcher) download(ctx context.Context, conditional bool) (*Feed, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.URL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("User-Agent", app.Name)
-	if etag := f.cachedETag(); etag != "" {
+	if etag := f.cachedETag(); conditional && etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
 
@@ -180,27 +186,47 @@ func (f *Fetcher) metaPath() string {
 	return filepath.Join(f.CacheDir, metaFile)
 }
 
-// Parse decodes a triage feed, lowercases every btih and rejects a feed with no rows.
+// Parse decodes a triage feed, lowercases every btih, drops rows whose btih is
+// not a valid infohash and rejects a feed with no rows left.
 func Parse(r io.Reader) (*Feed, error) {
 	var doc struct {
 		Rows  []Row `json:"rows"`
 		Stats struct {
-			ScrapeTime string `json:"scrape_time"`
+			ScrapeTime json.RawMessage `json:"scrape_time"`
 		} `json:"stats"`
 	}
 	if err := json.NewDecoder(r).Decode(&doc); err != nil {
 		return nil, fmt.Errorf("decode feed: %w", err)
 	}
-	if len(doc.Rows) == 0 {
-		return nil, errors.New("triage feed has no rows")
+
+	rows := make([]Row, 0, len(doc.Rows))
+	for _, row := range doc.Rows {
+		row.BTIH = strings.ToLower(row.BTIH)
+		if !engine.ValidBTIH(row.BTIH) {
+			continue
+		}
+		rows = append(rows, row)
 	}
-	for i := range doc.Rows {
-		doc.Rows[i].BTIH = strings.ToLower(doc.Rows[i].BTIH)
+	if skipped := len(doc.Rows) - len(rows); skipped > 0 {
+		slog.Warn("skipped triage rows with invalid btih", "count", skipped)
+	}
+	if len(rows) == 0 {
+		return nil, errors.New("triage feed has no valid rows")
 	}
 
-	feed := &Feed{Rows: doc.Rows}
-	if t, err := time.Parse(time.RFC3339, doc.Stats.ScrapeTime); err == nil {
-		feed.ScrapeTime = t
+	return &Feed{Rows: rows, ScrapeTime: parseScrapeTime(doc.Stats.ScrapeTime)}, nil
+}
+
+// parseScrapeTime treats any value it cannot read as RFC3339 as absent, so a
+// malformed stats field never costs the whole feed.
+func parseScrapeTime(raw json.RawMessage) time.Time {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return time.Time{}
 	}
-	return feed, nil
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }

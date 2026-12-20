@@ -109,6 +109,35 @@ func TestFetchServerErrorFallsBackToCache(t *testing.T) {
 	}
 }
 
+func TestFetchRefetchesWhenCachedBodyUnreadable(t *testing.T) {
+	f := newTestFetcher(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write([]byte(validFeed))
+	})
+
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.CacheDir, feedFile), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	feed, err := f.Fetch(context.Background())
+	if err != nil {
+		t.Fatalf("expected refetch to succeed, got error: %v", err)
+	}
+	if feed.FromCache || feed.FetchErr != nil {
+		t.Fatalf("refetch should be a fresh feed: %+v", feed)
+	}
+	if len(feed.Rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(feed.Rows))
+	}
+}
+
 func TestFetchServerErrorWithoutCache(t *testing.T) {
 	f := newTestFetcher(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -162,6 +191,8 @@ func TestFetchCorruptCacheAndFailedFetch(t *testing.T) {
 	}
 }
 
+const oneRow = `{"btih": "cc00000000000000000000000000000000000001"}`
+
 func TestParse(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -180,17 +211,30 @@ func TestParse(t *testing.T) {
 		},
 		{
 			name:     "missing stats leaves zero scrape time",
-			input:    `{"rows": [{"btih": "ab"}]}`,
+			input:    `{"rows": [` + oneRow + `]}`,
 			wantRows: 1,
-			wantBTIH: "ab",
+			wantBTIH: "cc00000000000000000000000000000000000001",
 		},
 		{
 			name:     "unparseable scrape time leaves zero",
-			input:    `{"rows": [{"btih": "ab"}], "stats": {"scrape_time": "yesterday"}}`,
+			input:    `{"rows": [` + oneRow + `], "stats": {"scrape_time": "yesterday"}}`,
 			wantRows: 1,
-			wantBTIH: "ab",
+			wantBTIH: "cc00000000000000000000000000000000000001",
+		},
+		{
+			name:     "non-string scrape time leaves zero",
+			input:    `{"rows": [` + oneRow + `], "stats": {"scrape_time": 1734700000}}`,
+			wantRows: 1,
+			wantBTIH: "cc00000000000000000000000000000000000001",
+		},
+		{
+			name:     "rows with invalid btih are dropped",
+			input:    `{"rows": [{"btih": "ab"}, {"btih": "zz00000000000000000000000000000000000001"}, ` + oneRow + `]}`,
+			wantRows: 1,
+			wantBTIH: "cc00000000000000000000000000000000000001",
 		},
 		{name: "empty rows is an error", input: `{"rows": []}`, wantErr: true},
+		{name: "all rows invalid is an error", input: `{"rows": [{"btih": "ab"}]}`, wantErr: true},
 		{name: "truncated json is an error", input: `{"rows": [{"btih":`, wantErr: true},
 	}
 	for _, tt := range tests {
@@ -243,5 +287,8 @@ func TestParseRealSample(t *testing.T) {
 	}
 	if len(feed.Rows) <= 20000 {
 		t.Fatalf("rows = %d, want > 20000", len(feed.Rows))
+	}
+	if feed.ScrapeTime.IsZero() {
+		t.Fatal("ScrapeTime not parsed from sample")
 	}
 }
