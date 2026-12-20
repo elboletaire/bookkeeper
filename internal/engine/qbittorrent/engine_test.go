@@ -210,12 +210,12 @@ func TestRemoveUnknownIsNoop(t *testing.T) {
 }
 
 func TestRemoveMatchesUppercaseBTIH(t *testing.T) {
-	f := &fakeWebUI{infos: []Info{{Hash: "h1", InfoHashV1: strings.ToUpper(ourBTIH), Category: app.Name}}}
+	f := &fakeWebUI{infos: []Info{{Hash: foreignH, InfoHashV1: strings.ToUpper(ourBTIH), Category: app.Name}}}
 	e := newFakeEngine(t, f)
 	if err := e.Remove(context.Background(), ourBTIH, false); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.deletes) != 1 || f.deletes[0] != "h1|false" {
+	if len(f.deletes) != 1 || f.deletes[0] != foreignH+"|false" {
 		t.Errorf("deletes = %v", f.deletes)
 	}
 }
@@ -223,5 +223,38 @@ func TestRemoveMatchesUppercaseBTIH(t *testing.T) {
 func TestCloseIsNoop(t *testing.T) {
 	if err := (&Engine{}).Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A WebUI may return subcategories or ignore the filter; List must still count only our category.
+func TestListSkipsForeignCategories(t *testing.T) {
+	f := &fakeWebUI{
+		ignoreCategory: true,
+		infos: []Info{
+			{Hash: ourBTIH, Name: "ours", Category: app.Name, Progress: 1},
+			{Hash: foreignH, Name: "sub", Category: app.Name + "/x", Progress: 1},
+			{Hash: "3333333333333333333333333333333333333333", Name: "user", Category: "movies", Progress: 1},
+		},
+	}
+	e := newFakeEngine(t, f)
+	got, err := e.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "ours" {
+		t.Fatalf("List() = %+v, want only the app category", got)
+	}
+}
+
+func TestRemoveRefusesInvalidQBittorrentID(t *testing.T) {
+	f := &fakeWebUI{infos: []Info{
+		{Hash: "all", InfoHashV1: ourBTIH, Name: "odd", Category: app.Name},
+	}}
+	e := newFakeEngine(t, f)
+	if err := e.Remove(context.Background(), ourBTIH, true); err == nil {
+		t.Fatal("expected an error for a non-ID hash")
+	}
+	if len(f.deletes) != 0 {
+		t.Fatalf("unexpected deletes: %v", f.deletes)
 	}
 }

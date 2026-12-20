@@ -143,9 +143,15 @@ func (c *Client) Add(ctx context.Context, magnet, savePath, category, tags strin
 }
 
 // Delete removes torrents by ID. It sends nothing when hashes is empty.
+// "all" would make the WebUI delete every torrent, so it is refused with the empty and "|" cases.
 func (c *Client) Delete(ctx context.Context, hashes []string, deleteFiles bool) error {
 	if len(hashes) == 0 {
 		return nil
+	}
+	for _, h := range hashes {
+		if h == "" || strings.Contains(h, "|") || strings.EqualFold(h, "all") {
+			return fmt.Errorf("qbittorrent: refusing to delete invalid torrent ID %q", h)
+		}
 	}
 	r := formRequest(http.MethodPost, "torrents/delete", url.Values{
 		"hashes":      {strings.Join(hashes, "|")},
@@ -185,7 +191,7 @@ func (c *Client) do(ctx context.Context, r request) (int, []byte, error) {
 	}
 	status, body, err = c.roundTrip(ctx, r)
 	if err == nil && isAuthFailure(status) {
-		return 0, nil, ErrUnauthorized
+		return 0, nil, fmt.Errorf("%w (check credentials, WebUI host header validation or IP ban)", ErrUnauthorized)
 	}
 	return status, body, err
 }

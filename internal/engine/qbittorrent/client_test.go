@@ -3,6 +3,7 @@ package qbittorrent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/elboletaire/bookkeeper/internal/app"
 	"github.com/elboletaire/bookkeeper/internal/engine"
 )
 
@@ -38,7 +40,8 @@ func TestLogin(t *testing.T) {
 					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 				}
 				if err := r.ParseForm(); err != nil {
-					t.Fatal(err)
+					t.Error(err)
+					return
 				}
 				if r.PostForm.Get("username") != "u" || r.PostForm.Get("password") != "p" {
 					t.Errorf("credentials not sent: %v", r.PostForm)
@@ -56,15 +59,15 @@ func TestListSendsCategoryAndDecodes(t *testing.T) {
 		if r.URL.Path != "/api/v2/torrents/info" {
 			t.Errorf("path = %s", r.URL.Path)
 		}
-		if got := r.URL.Query().Get("category"); got != "bookkeeper" {
+		if got := r.URL.Query().Get("category"); got != app.Name {
 			t.Errorf("category = %q", got)
 		}
-		io.WriteString(w, `[
-			{"hash":"AAAA","infohash_v1":"","name":"x","category":"bookkeeper","state":"stalledUP","progress":1,"total_size":100,"added_on":1700000000},
-			{"hash":"bbbb","infohash_v1":"CCCC","name":"y","category":"bookkeeper","state":"metaDL","progress":0,"total_size":0,"added_on":0}
-		]`)
+		fmt.Fprintf(w, `[
+			{"hash":"AAAA","infohash_v1":"","name":"x","category":%[1]q,"state":"stalledUP","progress":1,"total_size":100,"added_on":1700000000},
+			{"hash":"bbbb","infohash_v1":"CCCC","name":"y","category":%[1]q,"state":"metaDL","progress":0,"total_size":0,"added_on":0}
+		]`, app.Name)
 	})
-	infos, err := NewClient(srv.URL, "", "").List(context.Background(), "bookkeeper")
+	infos, err := NewClient(srv.URL, "", "").List(context.Background(), app.Name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,11 +87,10 @@ func TestListSendsCategoryAndDecodes(t *testing.T) {
 
 func TestAdd(t *testing.T) {
 	tests := []struct {
-		name     string
-		status   int
-		body     string
-		wantErr  error
-		savePath string
+		name    string
+		status  int
+		body    string
+		wantErr error
 	}{
 		{name: "Ok. body", status: http.StatusOK, body: "Ok."},
 		{name: "json 202", status: http.StatusAccepted, body: `{"ok":true}`},
@@ -103,15 +105,16 @@ func TestAdd(t *testing.T) {
 					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 				}
 				if err := r.ParseMultipartForm(1 << 20); err != nil {
-					t.Fatal(err)
+					t.Error(err)
+					return
 				}
 				if got := r.FormValue("urls"); got != "magnet:?xt=urn:btih:abc" {
 					t.Errorf("urls = %q", got)
 				}
-				if got := r.FormValue("category"); got != "bookkeeper" {
+				if got := r.FormValue("category"); got != app.Name {
 					t.Errorf("category = %q", got)
 				}
-				if got := r.FormValue("tags"); got != "bookkeeper" {
+				if got := r.FormValue("tags"); got != app.Name {
 					t.Errorf("tags = %q", got)
 				}
 				if _, ok := r.MultipartForm.Value["savepath"]; ok {
@@ -120,7 +123,7 @@ func TestAdd(t *testing.T) {
 				w.WriteHeader(tt.status)
 				io.WriteString(w, tt.body)
 			})
-			err := NewClient(srv.URL, "", "").Add(context.Background(), "magnet:?xt=urn:btih:abc", "", "bookkeeper", "bookkeeper")
+			err := NewClient(srv.URL, "", "").Add(context.Background(), "magnet:?xt=urn:btih:abc", "", app.Name, app.Name)
 			checkErr(t, err, tt.wantErr)
 		})
 	}
@@ -129,14 +132,15 @@ func TestAdd(t *testing.T) {
 func TestAddSendsSavePathWhenSet(t *testing.T) {
 	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseMultipartForm(1 << 20); err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
 		if got := r.FormValue("savepath"); got != "/data/x" {
 			t.Errorf("savepath = %q", got)
 		}
 		io.WriteString(w, "Ok.")
 	})
-	if err := NewClient(srv.URL, "", "").Add(context.Background(), "magnet:?x", "/data/x", "bookkeeper", "bookkeeper"); err != nil {
+	if err := NewClient(srv.URL, "", "").Add(context.Background(), "magnet:?x", "/data/x", app.Name, app.Name); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -182,12 +186,12 @@ func TestEnsureCategoryToleratesConflict(t *testing.T) {
 				if r.URL.Path != "/api/v2/torrents/createCategory" {
 					t.Errorf("path = %s", r.URL.Path)
 				}
-				if got := r.PostFormValue("category"); got != "bookkeeper" {
+				if got := r.PostFormValue("category"); got != app.Name {
 					t.Errorf("category = %q", got)
 				}
 				w.WriteHeader(tt.status)
 			})
-			err := NewClient(srv.URL, "", "").EnsureCategory(context.Background(), "bookkeeper")
+			err := NewClient(srv.URL, "", "").EnsureCategory(context.Background(), app.Name)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("EnsureCategory() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -269,5 +273,32 @@ func checkErr(t *testing.T, got, want error) {
 		t.Fatal("expected an error")
 	case want != nil && want != errAny && !errors.Is(got, want):
 		t.Fatalf("error = %v, want %v", got, want)
+	}
+}
+
+func TestDeleteRefusesUnsafeIDs(t *testing.T) {
+	tests := []struct {
+		name   string
+		hashes []string
+	}{
+		{name: "empty entry", hashes: []string{"h1", ""}},
+		{name: "all", hashes: []string{"all"}},
+		{name: "ALL in list", hashes: []string{"h1", "All"}},
+		{name: "pipe inside entry", hashes: []string{"h1|h2"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+			})
+			err := NewClient(srv.URL, "", "").Delete(context.Background(), tt.hashes, true)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if n := calls.Load(); n != 0 {
+				t.Errorf("unsafe delete sent %d requests", n)
+			}
+		})
 	}
 }

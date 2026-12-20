@@ -45,6 +45,10 @@ func (e *Engine) List(ctx context.Context) ([]engine.Torrent, error) {
 	}
 	out := make([]engine.Torrent, 0, len(infos))
 	for _, i := range infos {
+		// The server-side filter also matches subcategories, so foreign items are dropped here too.
+		if i.Category != app.Name {
+			continue
+		}
 		t := engine.Torrent{
 			BTIH:      i.BTIH(),
 			Name:      i.Name,
@@ -78,9 +82,26 @@ func (e *Engine) Remove(ctx context.Context, btih string, deleteData bool) error
 		if i.Category != app.Name || i.BTIH() != want {
 			continue
 		}
+		// Hash goes straight into the delete request, so anything but a torrent ID is refused.
+		if !isTorrentID(i.Hash) {
+			return fmt.Errorf("qbittorrent: refusing to delete %q: invalid torrent ID %q", i.Name, i.Hash)
+		}
 		return e.client.Delete(ctx, []string{i.Hash}, deleteData)
 	}
 	return nil
 }
 
 func (e *Engine) Close() error { return nil }
+
+// isTorrentID accepts a v1 (40 hex) or v2 (64 hex) torrent ID, in either case.
+func isTorrentID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
