@@ -241,6 +241,8 @@ func TestDryRunChangesNothing(t *testing.T) {
 	a, b := row('a', 1, "critical"), row('b', 1, "critical")
 	h := newHarness(t, 3*gib, func(now *time.Time) Feeds { return staticFeed(now, a, b) })
 	h.c.Cfg.DryRun = true
+	// Held data that alone exceeds the budget, so a live run would remove it.
+	h.fake.Torrents[hash('z')] = engine.Torrent{BTIH: hash('z'), SizeBytes: 5 * gib, Complete: true, AddedAt: t0}
 
 	sum, err := h.c.RunOnce(context.Background())
 	if err != nil {
@@ -249,11 +251,50 @@ func TestDryRunChangesNothing(t *testing.T) {
 	if len(h.fake.Added) != 0 || len(h.fake.Removed) != 0 {
 		t.Errorf("dry run touched the engine: added %v, removed %v", h.fake.Added, h.fake.Removed)
 	}
-	if sum.Added != 2 || sum.UsedBytes != a.SizeBytes()+b.SizeBytes() {
+	if sum.Removed != 1 || sum.Added != 2 || sum.UsedBytes != a.SizeBytes()+b.SizeBytes() {
 		t.Errorf("dry run summary = %+v, want 2 would-add within budget", sum)
 	}
 	if _, err := os.Stat(h.c.StatePath()); !os.IsNotExist(err) {
 		t.Errorf("dry run wrote state: %v", err)
+	}
+}
+
+func TestFailedRemoveKeepsEntryAndCountsData(t *testing.T) {
+	z := hash('z')
+	h := newHarness(t, 3*gib, func(now *time.Time) Feeds { return staticFeed(now) })
+	h.fake.Torrents[z] = engine.Torrent{BTIH: z, SizeBytes: 5 * gib, Complete: true, AddedAt: t0}
+	h.fake.RemoveErr[z] = errors.New("busy")
+
+	// The seeded hysteresis timer must survive the failed drop so it is retried next cycle.
+	healthy := t0.Add(-10 * time.Hour)
+	seed := retention.NewState()
+	seed.Torrents[z] = &retention.Entry{AddedAt: t0, SizeBytes: 5 * gib, HealthySince: &healthy, ProgressAt: t0}
+	data, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(h.c.Cfg.StateDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.c.StatePath(), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := h.c.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	// The torrent still occupies its 5 GiB, so nothing may be added on top of it.
+	if sum.Removed != 0 || sum.UsedBytes != 5*gib || len(h.fake.Added) != 0 {
+		t.Errorf("summary = %+v, added %v; want nothing removed, 5 GiB used, nothing added", sum, h.fake.Added)
+	}
+	st := readState(t, h.c)
+	e, ok := st.Torrents[z]
+	if !ok || e.HealthySince == nil || !e.HealthySince.Equal(healthy) {
+		t.Errorf("entry after failed remove = %+v, want HealthySince %v kept", e, healthy)
+	}
+	if _, ok := st.Removed[z]; ok {
+		t.Errorf("failed remove put the torrent on cooldown")
 	}
 }
 

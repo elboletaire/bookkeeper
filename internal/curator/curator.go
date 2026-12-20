@@ -79,6 +79,14 @@ func (c *Curator) RunOnce(ctx context.Context) (Summary, error) {
 		names[t.BTIH] = t.Name
 	}
 
+	// Evaluate mutates entries through their pointers, so the snapshot holds copies to restore after a failed Remove.
+	prev := make(map[string]retention.Entry, len(st.Torrents))
+	for h, e := range st.Torrents {
+		if e != nil {
+			prev[h] = *e
+		}
+	}
+
 	res := retention.Evaluate(held, rows, st, retention.Policy{
 		BudgetBytes:   c.Cfg.StorageBudget,
 		DropSeeders:   c.Cfg.DropSeeders,
@@ -98,7 +106,12 @@ func (c *Curator) RunOnce(ctx context.Context) (Summary, error) {
 		}
 		if err := c.Engine.Remove(ctx, rm.Hash, true); err != nil {
 			// The data is still on disk, so it keeps counting against the budget.
-			used += heldSize(held, rows, rm.Hash)
+			used += heldSize(held, rows, prev, rm.Hash)
+			// Restoring the entry keeps the hysteresis timers, so the drop is retried next cycle.
+			if p, ok := prev[rm.Hash]; ok {
+				st.Torrents[rm.Hash] = &p
+			}
+			delete(st.Removed, rm.Hash)
 			log.Error("remove failed", "btih", rm.Hash, "name", names[rm.Hash], "err", err)
 			continue
 		}
@@ -108,7 +121,7 @@ func (c *Curator) RunOnce(ctx context.Context) (Summary, error) {
 
 	picks, err := selection.Select(feed.Rows, selection.Options{
 		Strategy:        c.Cfg.Strategy,
-		BudgetBytes:     c.Cfg.StorageBudget - res.UsedBytes,
+		BudgetBytes:     c.Cfg.StorageBudget - used,
 		IncludeDead:     c.Cfg.IncludeDead,
 		IncludeMetadata: c.Cfg.IncludeMetadata,
 		Sources:         c.Cfg.Sources,
@@ -169,7 +182,7 @@ func (c *Curator) RunOnce(ctx context.Context) (Summary, error) {
 // Run refreshes immediately, then every RefreshInterval, until ctx is done.
 func (c *Curator) Run(ctx context.Context) error {
 	for {
-		if _, err := c.RunOnce(ctx); err != nil {
+		if _, err := c.RunOnce(ctx); err != nil && ctx.Err() == nil {
 			c.logger().Error("refresh cycle failed", "err", err)
 		}
 		select {
@@ -180,8 +193,8 @@ func (c *Curator) Run(ctx context.Context) error {
 	}
 }
 
-// loadState treats a corrupt state file as empty: the worst case is a
-// re-evaluation, while a missing or unreadable file must not be overwritten silently.
+// loadState treats a missing or corrupt state file as empty, since the worst case is a
+// re-evaluation; any other read error aborts so tracked state is never silently replaced.
 func (c *Curator) loadState() (*retention.State, error) {
 	data, err := os.ReadFile(c.StatePath())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -212,14 +225,14 @@ func (c *Curator) saveState(st *retention.State) error {
 	return nil
 }
 
-// heldSize is the space a held torrent occupies, falling back to the feed estimate while metadata is unknown.
-func heldSize(held []engine.Torrent, rows map[string]triage.Row, btih string) int64 {
+// heldSize is the space a held torrent occupies, falling back to the larger of the recorded and feed estimates while metadata is unknown.
+func heldSize(held []engine.Torrent, rows map[string]triage.Row, prev map[string]retention.Entry, btih string) int64 {
 	for _, t := range held {
 		if t.BTIH == btih && t.SizeBytes > 0 {
 			return t.SizeBytes
 		}
 	}
-	return rows[btih].SizeBytes()
+	return max(prev[btih].SizeBytes, rows[btih].SizeBytes())
 }
 
 func (c *Curator) now() time.Time {
