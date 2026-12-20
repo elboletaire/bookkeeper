@@ -1,0 +1,7 @@
+/bookkeeper
+/dist/
+/data/
+.worktrees/
+.plan/
+*.test
+.env
