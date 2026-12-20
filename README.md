@@ -84,7 +84,7 @@ A torrent is dropped when:
 - **It recovered.** It has had at least `DROP_SEEDERS` seeders for `DROP_AFTER` without a break, you have held it for at least `MIN_HOLD`, and it is still in the feed. The seeder count includes your own instance.
 - **It stalled.** It is incomplete and has made no download progress for `STALL_AFTER`. Complete torrents never stall.
 - **It is obsolete.** The feed marks it as superseded. This applies at once.
-- **You are over budget.** After you lower `STORAGE_BUDGET`, torrents are removed until the rest fits: incomplete ones first (least progress first), then complete ones with the most seeders.
+- **You are over budget.** After you lower `STORAGE_BUDGET`, torrents are removed until the rest fits: incomplete ones first, least progress first, then complete ones with the most seeders. On a tie the largest goes first, so as few torrents as possible are removed.
 
 A torrent dropped as recovered, stalled or obsolete is not added again for 14 days. Neither is one the engine refused to add.
 
@@ -126,6 +126,7 @@ docker run -d --name bookkeeper --restart unless-stopped \
 - `QBIT_URL` must be reachable from the container: the host's LAN address, or the service name when both containers share a Docker network.
 - Dropping a torrent deletes its files through qBittorrent.
 - Your qBittorrent settings still apply, including seeding time and ratio limits. A limit that stops or removes torrents works against bookkeeper; exempt the category or raise the limits.
+- qBittorrent's queueing limits (maximum active downloads and torrents) apply too. A torrent left queued makes no progress, so it is dropped as stalled after `STALL_AFTER` and not added again for 14 days. Raise those limits or disable queueing.
 - Port forwarding is qBittorrent's business here; bookkeeper publishes no ports.
 - The volume holds only state and the feed cache.
 

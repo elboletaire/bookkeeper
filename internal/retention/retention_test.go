@@ -246,6 +246,27 @@ func TestOverBudgetOrdering(t *testing.T) {
 	}
 }
 
+func TestOverBudgetPrefersLargestWhenTied(t *testing.T) {
+	// All at progress 0: size, not btih, must decide which one goes.
+	torrents := []engine.Torrent{
+		{BTIH: hash('a'), SizeBytes: 69e6, AddedAt: ago(time.Hour)},
+		{BTIH: hash('b'), SizeBytes: 4.9e9, AddedAt: ago(time.Hour)},
+		{BTIH: hash('c'), SizeBytes: 16e6, AddedAt: ago(time.Hour)},
+	}
+	st := NewState()
+	p := policy()
+	p.BudgetBytes = 100e6
+
+	res := Evaluate(torrents, nil, st, p, false, now)
+
+	if got := removalsOf(res); !reflect.DeepEqual(got, []string{"b:over-budget"}) {
+		t.Fatalf("removals = %v, want only the 4.9GB torrent", got)
+	}
+	if res.UsedBytes != 85e6 {
+		t.Fatalf("UsedBytes = %d, want 85e6", res.UsedBytes)
+	}
+}
+
 func TestCooldownPopulatedAndPruned(t *testing.T) {
 	kept, _ := heldOf('k', 1, true)
 	st := NewState()

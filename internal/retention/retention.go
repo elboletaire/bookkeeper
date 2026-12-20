@@ -137,16 +137,18 @@ func Evaluate(held []engine.Torrent, rows map[string]triage.Row, st *State, p Po
 	}
 
 	var remaining []engine.Torrent
+	sizes := make(map[string]int64, len(held))
 	var used int64
 	for _, t := range held {
 		if !dropped[t.BTIH] {
 			remaining = append(remaining, t)
-			used += effectiveSize(t, rows[t.BTIH], st.Torrents[t.BTIH])
+			sizes[t.BTIH] = effectiveSize(t, rows[t.BTIH], st.Torrents[t.BTIH])
+			used += sizes[t.BTIH]
 		}
 	}
 	if used > p.BudgetBytes {
 		slices.SortFunc(remaining, func(a, b engine.Torrent) int {
-			return victimOrder(a, b, rows)
+			return victimOrder(a, b, rows, sizes)
 		})
 		for _, t := range remaining {
 			if used <= p.BudgetBytes {
@@ -184,8 +186,9 @@ func effectiveSize(t engine.Torrent, row triage.Row, e *Entry) int64 {
 }
 
 // victimOrder sorts the first torrents to drop first: incomplete ones by
-// lowest progress, then complete ones by most live seeders.
-func victimOrder(a, b engine.Torrent, rows map[string]triage.Row) int {
+// lowest progress, then complete ones by most live seeders, then larger
+// first so the fewest torrents go.
+func victimOrder(a, b engine.Torrent, rows map[string]triage.Row, sizes map[string]int64) int {
 	if a.Complete != b.Complete {
 		if !a.Complete {
 			return -1
@@ -197,6 +200,9 @@ func victimOrder(a, b engine.Torrent, rows map[string]triage.Row) int {
 			return c
 		}
 	} else if c := cmp.Compare(rows[b.BTIH].LiveSeeders, rows[a.BTIH].LiveSeeders); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(sizes[b.BTIH], sizes[a.BTIH]); c != 0 {
 		return c
 	}
 	return strings.Compare(a.BTIH, b.BTIH)
