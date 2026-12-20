@@ -201,4 +201,4 @@ bookkeeper downloads and shares torrents without asking you about each one. Shar
 
 ## License
 
-TBD
+[AGPL-3.0](LICENSE). If you run a modified version as a network service, you must offer its source to its users.
